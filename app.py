@@ -1,3 +1,4 @@
+#modified final code 
 import streamlit as st
 from dotenv import load_dotenv
 import os
@@ -9,13 +10,17 @@ from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
 import io
 import time
-
+import docx
+import pandas as pd
+from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE
 # ─── Google Cloud Vision imports ────────────────────────────────────────
 from google.cloud import vision_v1 as vision
 from google.oauth2 import service_account
 
 # ─── PyMuPDF for PDF page → image conversion (not used for images now) ──
-import fitz  # pip install PyMuPDF
+import fitz
+
 
 # ─── Session state initialization ───────────────────────────────────────
 defaults = {
@@ -55,7 +60,44 @@ except Exception as e:
     st.error(f"Failed to initialize Google Cloud Vision: {e}")
     st.stop()
 
-# Gemini
+
+
+
+def extract_text_from_file(uploaded_file):
+    file_type = uploaded_file.name.split(".")[-1].lower()
+
+    if file_type == "pdf":
+        return extract_pdf_text_smart(uploaded_file.getvalue())
+
+    elif file_type in ["png", "jpg", "jpeg"]:
+        image = vision.Image(content=uploaded_file.read())
+        response = vision_client.document_text_detection(image=image)
+        return response.full_text_annotation.text if response.full_text_annotation else ""
+
+    elif file_type == "docx":
+        doc = docx.Document(uploaded_file)
+        return "\n".join([para.text for para in doc.paragraphs])
+
+    elif file_type == "txt":
+        return uploaded_file.read().decode("utf-8")
+
+    elif file_type == "xlsx":
+        df = pd.read_excel(uploaded_file)
+        return df.to_string()
+
+    elif file_type == "pptx":
+        prs = Presentation(uploaded_file)
+        text = ""
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                if hasattr(shape, "text"):
+                    text += shape.text + "\n"
+        return text
+
+    else:
+        return "Unsupported file type"
+
+
 genai.configure(api_key=GEMINI_API_KEY)
 model = genai.GenerativeModel('gemini-2.5-flash')
 # ─── OCR Function ────────────────────────────────────────────────────────
@@ -80,17 +122,37 @@ def ocr_pdf_no_bucket(pdf_bytes):
             full_text += f"\n--- Page {page_num + 1} ---\n"
             full_text += response.full_text_annotation.text + "\n\n"
 
-        time.sleep(0.8)  # rate limit safety
+        time.sleep(0.3)  # rate limit safety
 
     doc.close()
     return full_text.strip()
 
+
+def extract_pdf_text_smart(file_bytes):
+    doc = fitz.open(stream=file_bytes, filetype="pdf")
+    text = ""
+
+    for page in doc:
+        text += page.get_text()
+
+    doc.close()
+
+    # If no text → fallback to OCR
+    if len(text.strip()) < 50:
+        return ocr_pdf_no_bucket(file_bytes)
+
+    return text
+
 # ─── UI ───────────────────────────────────────────────────────────────────
 st.set_page_config(page_title="AI PPT – OCR + Gemini", layout="wide")
-st.title("AI PowerPoint Generator – Vision OCR + Gemini")
+st.title("AI PowerPoint Generator ")
 st.markdown("Extracts text from scanned PDFs and turns it into structured slides")
 
-uploaded_file = st.file_uploader("Upload PDF", type=["pdf"])
+# uploaded_file = st.file_uploader("Upload PDF", type=["pdf"])
+uploaded_file = st.file_uploader(
+    "Upload Document",
+    type=["pdf", "png", "jpg", "jpeg", "docx", "txt", "xlsx", "pptx"]
+)
 
 col1, col2, col3 = st.columns([4, 2, 2])
 with col1:
@@ -111,6 +173,33 @@ with col2:
 with col3:
     temperature = st.slider("Creativity (temperature)", 0.0, 0.7, 0.15, 0.05)
 
+theme = st.selectbox(
+    "Select Presentation Theme",
+    ["Light", "Dark", "Blue", "Corporate"],
+    index=0
+)
+
+def get_theme_styles(theme):
+    if theme == "Dark":
+        return {
+            "bg_color": (0, 0, 0),
+            "font_color": (255, 255, 255)
+        }
+    elif theme == "Blue":
+        return {
+            "bg_color": (0, 102, 204),
+            "font_color": (255, 255, 255)
+        }
+    elif theme == "Corporate":
+        return {
+            "bg_color": (240, 240, 240),
+            "font_color": (0, 0, 0)
+        }
+    else:  # Light
+        return {
+            "bg_color": (255, 255, 255),
+            "font_color": (0, 0, 0)
+        }
 # ─── Action buttons ──────────────────────────────────────────────────────
 col_gen, col_ref = st.columns([1, 1])
 
@@ -118,13 +207,16 @@ generate_triggered = col_gen.button("Generate New Presentation", type="primary",
 refine_triggered = col_ref.button("Apply Refinement → Update", disabled=not st.session_state.generated_data)
 
 if uploaded_file is not None:
-    st.session_state.pdf_bytes = uploaded_file.read()
+    file_bytes = uploaded_file.getvalue()
+
+st.write("DEBUG:", generate_triggered, uploaded_file is not None)
 
 # ─── Processing logic ────────────────────────────────────────────────────
-if generate_triggered and st.session_state.pdf_bytes:
-    with st.spinner("Extracting text with Google Cloud Vision OCR..."):
+if generate_triggered and uploaded_file is not None:
+    with st.spinner("Extracting text from document..."):
         try:
-            extracted = ocr_pdf_no_bucket(st.session_state.pdf_bytes)
+            # extracted = ocr_pdf_no_bucket(st.session_state.pdf_bytes)
+            extracted = extract_text_from_file(uploaded_file)
             st.session_state.extracted_text = extracted
         except Exception as e:
             st.error(f"OCR failed: {str(e)}")
@@ -266,34 +358,111 @@ Rules:
                 if 'response' in locals() and hasattr(response, 'text'):
                     st.code(response.text[:2000], language="text")
 
-# ─── Show & Edit JSON + Build PPTX ───────────────────────────────────────
 if st.session_state.generated_data is not None:
-    st.subheader("Presentation Structure (JSON)")
-    st.caption("You can edit JSON directly here — changes are immediately used for PPTX download")
+    # Create a working copy – we only save back after user clicks Apply
+    current_data = st.session_state.generated_data.copy()
 
-    edited = st.text_area(
-        "Full JSON – edit freely",
-        value=st.session_state.edited_json_str,
-        height=400,
-        key="json_editor"
+    st.subheader("Customize Your Presentation")
+    st.markdown(
+        "Click on each slide to edit the title or bullet points. "
+        "Everything works like editing a simple document — no special codes needed."
     )
 
-    try:
-        current_data = json.loads(edited)
+    # Optional quick outline
+    with st.expander("List of All Slides", expanded=False):
+        for idx, s in enumerate(current_data.get("slides", [])):
+            bullets_count = len(s.get("content", [])) if s.get("type") == "bullets" else 0
+            chart_info = f"Chart ({s.get('chart_type', 'unknown')})" if s.get("type") == "chart" else ""
+            st.markdown(f"**Slide {idx+1}** – {s.get('title', 'Untitled')} {chart_info}")
+            if bullets_count > 0:
+                st.caption(f"• {bullets_count} bullet points")
+
+    # One expander per slide – simple editing
+    for i, slide in enumerate(current_data["slides"]):
+        s_type = slide.get("type", "bullets")
+        is_bullets = s_type == "bullets"
+        label = f"Slide {i+1} – {slide.get('title', 'Untitled')}"
+        if not is_bullets:
+            label += " (Chart)"
+
+        with st.expander(label, expanded=(i == 0)):
+            # Title field
+            new_title = st.text_input(
+                "Slide Title",
+                value=slide.get("title", "Untitled"),
+                key=f"title_{i}"
+            )
+            if new_title.strip():
+                slide["title"] = new_title.strip()
+
+            # Type switch (simple dropdown)
+            selected_type = st.selectbox(
+                "What should this slide show?",
+                options=["Bullet Points", "Chart / Graph"],
+                index=0 if is_bullets else 1,
+                key=f"type_{i}"
+            )
+            slide["type"] = "bullets" if selected_type == "Bullet Points" else "chart"
+
+            if slide["type"] == "bullets":
+                bullets_text = "\n".join(slide.get("content", []))
+                updated_bullets = st.text_area(
+                    "Bullet Points – one per line",
+                    value=bullets_text,
+                    height=180,
+                    key=f"content_{i}",
+                    help="Each line becomes one bullet. Keep them short and clear."
+                )
+                new_list = [line.strip() for line in updated_bullets.split("\n") if line.strip()]
+                slide["content"] = new_list
+
+                if len(new_list) > 7:
+                    st.warning("Tip: More than 7 bullets can make the slide crowded. Consider splitting.")
+            else:
+                # Chart – very limited direct editing
+                st.info("Chart data and style changes work best via the refinement box at the top.")
+                new_chart_title = st.text_input(
+                    "Chart Title",
+                    value=slide.get("chart_title", slide.get("title", "")),
+                    key=f"chart_title_{i}"
+                )
+                slide["chart_title"] = new_chart_title.strip() or slide.get("title", "")
+
+    # Apply button – this is when changes become permanent
+    if st.button("Save Changes & Refresh PowerPoint", type="primary", use_container_width=True):
         st.session_state.generated_data = current_data
         st.session_state.edited_json_str = json.dumps(current_data, indent=2, ensure_ascii=False)
-    except json.JSONDecodeError:
-        current_data = st.session_state.generated_data
-        st.warning("JSON syntax invalid → using last valid version")
+        st.success("Changes saved. The updated PowerPoint is ready below ↓")
+        st.rerun()
 
-    st.info("""
-    • Small tweaks? → Enter instructions above + click **Apply Refinement → Update**  
-    • Want completely different structure? → Change settings + click **Generate New Presentation**  
-    • Manual fixes? → Edit JSON directly below
-    """)
+    st.markdown("---")
+    st.info(
+        "**Want to add/remove slides, change order, rewrite large parts, improve wording, "
+        "or make the presentation more executive-style?**\n\n"
+        "Just write what you want in plain English in the **Refinement instructions** box "
+        "(at the top of the page) and click **Apply Refinement → Update**."
+    )
 
-    with st.spinner("Building PowerPoint file..."):
+    # Debug / developer only – collapsed and at the bottom
+    with st.expander("🔧 Developer debug: Show internal structure (JSON)", expanded=False):
+        st.json(current_data)
+
+    # ───────────────────────────────────────────────
+    # Build and offer PPTX download (using current_data)
+    # ───────────────────────────────────────────────
+    with st.spinner("Preparing your PowerPoint file..."):
         prs = Presentation()
+
+        # Define chart_type_map once – before any slide creation
+        chart_type_map = {
+            "pie": XL_CHART_TYPE.PIE,
+            "bar": XL_CHART_TYPE.BAR_CLUSTERED,
+            "column": XL_CHART_TYPE.COLUMN_CLUSTERED,
+            "line": XL_CHART_TYPE.LINE
+        }
+
+
+        theme_style = get_theme_styles(theme)
 
         # Title slide
         slide = prs.slides.add_slide(prs.slide_layouts[0])
@@ -303,23 +472,24 @@ if st.session_state.generated_data is not None:
 
         # Content slides
         for slide_data in current_data.get("slides", []):
-            if slide_data.get("type") == "chart":
-                layout = prs.slide_layouts[5]  # blank / more space for chart
-            else:
-                layout = prs.slide_layouts[1]  # title + content
+            # Correct indentation – this should be aligned with slide.shapes.title.text
+            layout_idx = 5 if slide_data.get("type") == "chart" else 1
+            slide = prs.slides.add_slide(prs.slide_layouts[layout_idx])
+            # Set background
+            bg = slide.background
+            fill = bg.fill
+            fill.solid()
+            fill.fore_color.rgb = RGBColor(*theme_style["bg_color"])
+            slide.shapes.title.text = slide_data.get("title", "Slide")
+            for paragraph in slide.shapes.title.text_frame.paragraphs:
+                for run in paragraph.runs:
+                    run.font.color.rgb = RGBColor(*theme_style["font_color"])
 
-            slide = prs.slides.add_slide(layout)
-            title_shape = slide.shapes.title
-            title_shape.text = slide_data.get("title", "Slide")
-
             if slide_data.get("type") == "chart":
-                chart_type_map = {
-                    "pie": XL_CHART_TYPE.PIE,
-                    "bar": XL_CHART_TYPE.BAR_CLUSTERED,
-                    "column": XL_CHART_TYPE.COLUMN_CLUSTERED,
-                    "line": XL_CHART_TYPE.LINE
-                }
-                ctype = chart_type_map.get(slide_data.get("chart_type", "column"), XL_CHART_TYPE.COLUMN_CLUSTERED)
+                ctype = chart_type_map.get(
+                    slide_data.get("chart_type", "column"),
+                    XL_CHART_TYPE.COLUMN_CLUSTERED
+                )
 
                 chart_data = CategoryChartData()
                 chart_data.categories = slide_data.get("chart_categories", [])
@@ -329,14 +499,44 @@ if st.session_state.generated_data is not None:
                         tuple(serie.get("values", []))
                     )
 
-                chart = slide.shapes.add_chart(
-                    ctype, Inches(1), Inches(1.8), Inches(8), Inches(5), chart_data
-                ).chart
+                # Balanced dimensions: larger plot area + room for legend
+                left   = Inches(0.7)
+                top    = Inches(1.0)
+                width  = Inches(8.8)
+                height = Inches(5.5)          # increased for better plot visibility
 
+                chart_shape = slide.shapes.add_chart(
+                    ctype, left, top, width, height, chart_data
+                )
+                chart = chart_shape.chart
+
+                # Legend settings
                 chart.has_legend = True
+                chart.legend.include_in_layout = False
                 chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+
+                try:
+                    chart.category_axis.tick_labels.font.size = Pt(10)
+                except:
+                    pass
+
+                try:
+                    chart.value_axis.tick_labels.font.size = Pt(10)
+                except:
+                    pass
+
+                # Slightly smaller chart title
                 chart.has_title = True
-                chart.chart_title.text_frame.text = slide_data.get("chart_title") or slide_data["title"]
+                if chart.chart_title.has_text_frame:
+                    for para in chart.chart_title.text_frame.paragraphs:
+                        for run in para.runs:
+                            run.font.size = Pt(12)
+
+                chart.chart_title.text_frame.text = (
+                    slide_data.get("chart_title")
+                    or slide_data.get("title", "Chart")
+                )
+
             else:
                 tf = slide.placeholders[1].text_frame
                 tf.clear()
@@ -344,21 +544,17 @@ if st.session_state.generated_data is not None:
                     p = tf.add_paragraph()
                     p.text = bullet
                     p.font.size = Pt(18)
+                    p.font.color.rgb = RGBColor(*theme_style["font_color"])
 
         buffer = io.BytesIO()
         prs.save(buffer)
         buffer.seek(0)
 
         st.download_button(
-            label="⬇ Download PPTX",
+            label="⬇ Download PowerPoint (.pptx)",
             data=buffer,
-            file_name="ai_generated_presentation.pptx",
+            file_name="AI_Presentation.pptx",
             mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
             use_container_width=True
         )
 
-    with st.expander("Raw extracted OCR text (for debugging)"):
-        st.text_area("OCR Output", st.session_state.extracted_text, height=180)
-
-st.info("Best for PDFs up to ~15 pages. Very long documents may be slow or truncated.")
-st.caption("App built with Google Cloud Vision OCR + Gemini + python-pptx")
